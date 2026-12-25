@@ -5,11 +5,15 @@
  *    DIST_KEY    (ไม่บังคับ) รหัสของส่วนงานกระจาย: เห็นทุก DC ยื่นแทน DC และพิมพ์ข้อความได้ แต่พิจารณาไม่ได้
  *  DC เข้าใช้ด้วยรหัส PIN ราย DC ที่ผู้ดูแลสร้างในหน้าตั้งค่า */
 var FLEET_API='https://script.google.com/macros/s/AKfycbzuq0HRkXpYGzM0vuBk2gv6KabioEhy8pEpsvIoVvSGJLJyfrdSIw-E6ngkTiDvuI5c/exec';
+var CHECKIN_API='https://script.google.com/macros/s/AKfycby2PHg5fWR698JbJtMRjY-6Va3-YSLIqHDM8ANInHhLpqyBETRNEpSs6V4Bn8Ww2XG4/exec';/* NIMEX Check-in Daily (อ่านอย่างเดียว) */
 var TZ='Asia/Bangkok',HIDE={'680':1,'690':1,'801':1},DTRIP='จัดรถกระจาย+เข้ารับ',COLD='042';
 var TABS={
  req:{name:'Requests',cols:['id','status','dc','route','routeName','qty','vtype','reason','need','by','phone','mgr','note','created','startAt','screen','decAt','decBy','decNote','readDC','readFL','closeNote','updated','src']},
  cand:{name:'Candidates',cols:['id','req','dc','channel','hire','name','phone','added','by','contact','contactNote','contactAt','applyAt','workAt','code','result','resultAt','updated']},
  chat:{name:'Chat',cols:['id','req','time','role','who','text','kind']},
+ waive:{name:'Waive',cols:['id','type','status','dc','date','ref','plate','rel','driver','bills','delivered','failed','fine','sys','cause','detail','by','phone','photos','created','decAt','decBy','decNote','doneAt','doneBy','readDC','readFL','updated','src']},
+ trips:{name:'TripFail',cols:['id','date','dc','plate','rel','bills','delivered','cust']},
+ ck:{name:'CheckinFine',cols:['key','date','dc','code','plate','start','time','diff','status','fine','waived']},
  dcs:{name:'DCs',cols:['dc','name','zone','pin','email','active']},
  ref:{name:'Ref',cols:['dc','json']},
  set:{name:'Settings',cols:['key','json']},
@@ -17,6 +21,9 @@ var TABS={
 var REASONS=['พนักงานขับรถแจ้งลาออก','ผู้ประกอบการแจ้งลาออก','เพิ่มเส้นทางใหม่','พนักงานลาป่วยเนื่องจากประสบอุบัติเหตุ','ผู้ประกอบการรถเสีย(รถขาด)','อื่นๆ'];
 var HIRES=['พนักงานจ้างขับ(รายวัน)','พนักงานจ้างขับ(OS)','พนักงานจ้างขับ(เข้าระบบ)','ผู้ประกอบการ','รถเสริม'];
 var CONTACTS=['สนใจ นัดเข้ามากรอกใบสมัคร','มากรอกใบสมัครแล้ว','อยู่ระหว่างเตรียมเอกสาร','มาเรียนรู้การวิ่งงาน','ไม่รับสาย / ไม่ตอบกลับ','ได้งานแล้ว','ไม่สะดวกเรื่องเส้นทางหรือการเดินทาง','ไม่มาตามนัด','เอกสารไม่ครบ','ไม่สนใจเงื่อนไข','อื่นๆ'];
+/* สาเหตุขอเวฟ: [ข้อความ, 1 = ต้องแนบภาพ] */
+var CAUSES={fail:[['รถเสียหรือซ่อมระหว่างทาง',1],['อุบัติเหตุ',1],['พนักงานป่วยหรือเหตุฉุกเฉิน',1],['รถขนย้ายเข้าช้า ปล่อยรถสาย',0],['ฝนตกหนัก น้ำท่วม หรือถนนปิด',0],['คนขับใหม่หรือวิ่งแทน ไม่ชำนาญเส้นทาง',0],['รวมเส้นทางหรือระยะทางไกล',0],['บิลหรือสินค้ามากกว่าปกติ',0],['อื่นๆ',0]],
+ ckin:[['แอป Check-in หรือสัญญาณมีปัญหา',1],['รถเสียหรือซ่อม',1],['อุบัติเหตุ',1],['พนักงานป่วยหรือเหตุฉุกเฉิน',1],['DC นัดเข้างานเวลาอื่น',0],['ไปปฏิบัติงานจุดอื่นก่อนเข้า DC',0],['วันลาหรือไม่ได้วิ่งงาน',0],['อื่นๆ',0]]};
 var RESULTS={wait:1,ok:1,no:1,cancel:1};
 /* เกณฑ์ตั้งต้น: ต้นทุน 26% = ขอบเกรด D ของ Fleet Performance · แผน +10% = ค่าเตือนเดียวกับ Fleet Performance */
 var CFG_DEF={slaDays:3,slaFrom:'created',slaCount:'wd',costMax:26,planTol:10,utilMin:75,minTrips:5,autoPass:false,
@@ -70,10 +77,34 @@ function computeRef_(dcs,W){
  return out}
 function refreshRef(){var get=function(q){return JSON.parse(UrlFetchApp.fetch(FLEET_API+'?'+q,{followRedirects:true}).getContentText())};
  var m=get('a=meta'),ms=(m.months||[]).slice().sort().slice(-2),W=ms.map(function(x){return get('a=month&m='+x)});if(!m.dcs||!W.length)throw new Error('fleet_api');
- var R=computeRef_(m.dcs,W);saveRef_(R);return R.length}
+ var R=computeRef_(m.dcs,W);saveRef_(R);saveTrips_(W);
+ try{saveCk_(JSON.parse(UrlFetchApp.fetch(CHECKIN_API,{followRedirects:true}).getContentText()))}catch(e){log_('ระบบ','checkin_api',String(e))}
+ matchWaive_();return R.length}
 function saveRef_(R){writeAll_('ref',R.map(function(r){return{dc:r.dc,json:JSON.stringify(r)}}));
  var old={},have=read_('dcs');have.forEach(function(d){old[d.dc]=d});R.forEach(function(r){var d=old[r.dc];if(d){d.name=r.name;d.zone=r.zone}else have.push({dc:r.dc,name:r.name,zone:r.zone,pin:'',email:'',active:'1'})});writeAll_('dcs',have);
  putSet_('refAt',{at:now_(),from:R[0]&&R[0].from,to:R[0]&&R[0].to});bump_()}
+/* ---------- รายการที่ขอเวฟได้: เที่ยวที่ส่งไม่ครบ 14 วันล่าสุด · ค่าปรับ Check-in 31 วันล่าสุด ---------- */
+var REL={'01':'รถบริษัท','02':'รถร่วม','03':'รถร่วม','05':'รถเสริม'};
+function saveTrips_(W){var L=[],last='';W.forEach(function(m){(m.trips||[]).forEach(function(t){if(t[8]===DTRIP){L.push(t);if(t[1]>last)last=t[1]}})});if(!last)return;var from=addDays_(last,-13),seen={};
+ writeAll_('trips',L.filter(function(t){var k=String(t[0]);if(t[1]<from||!(+t[11]<+t[10])||HIDE[t[5]]||seen[k])return false;seen[k]=1;return true}).map(function(t){return{id:t[0],date:t[1],dc:t[5],plate:t[4],rel:REL[t[7]]||'',bills:t[10],delivered:t[11],cust:t[12]||0}}))}
+function saveCk_(j){if(!j||!j.rows||!j.rows.length)return;var last='';j.rows.forEach(function(r){if(r[5]>last)last=r[5]});var from=addDays_(last,-30);
+ writeAll_('ck',j.rows.filter(function(r){return r[5]>=from&&(+r[11]>0||r[12]==='1')}).map(function(r){return{key:r[0]+'|'+r[1]+'|'+r[5],date:r[5],dc:String(r[0]).split(' ')[0],code:r[1],plate:r[2],start:r[6],time:r[7],diff:r[8],status:r[10],fine:+r[11]>0?r[11]:r[13],waived:r[12]==='1'?'1':''}}))}
+function plateKey_(p){return String(p||'').replace(/[^0-9A-Za-z\u0E00-\u0E7F]/g,'')}
+function sysOf_(w,T,K){var i,x;if(w.type==='fail'){for(i=0;i<T.length;i++)if(T[i].id===w.ref&&T[i].dc===w.dc)return T[i];return null}
+ for(i=0;i<K.length;i++){x=K[i];if(x.dc===w.dc&&(x.key===w.ref||(x.date===w.date&&plateKey_(x.plate)===plateKey_(w.plate))))return x}return null}
+function applySys_(w,x){w.sys=x;w.date=x.date;w.plate=x.plate;if(w.type==='fail'){w.rel=x.rel;w.bills=x.bills;w.delivered=x.delivered;w.failed=String(x.bills-x.delivered)}else{w.ref=x.key;w.fine=x.fine}}
+/* หลังดึงข้อมูลใหม่: เติมตัวเลขให้รายการที่พิมพ์เอง และปิดงานเมื่อ Check-in Daily ยกเว้นค่าปรับแล้ว */
+function matchWaive_(){var L=read_('waive'),T=read_('trips'),K=read_('ck'),n=0;L.forEach(function(w,i){if(w.status==='cancelled')return;var x=(!w.sys||w.type==='ckin')?sysOf_(w,T,K):null,ch=false;if(!x)return;
+  if(!w.sys){applySys_(w,x);ch=true}
+  if(w.type==='ckin'&&x.waived==='1'&&w.status==='ok'){w.status='done';w.doneAt=now_();w.doneBy='ระบบ (Check-in Daily)';ch=true;sys_(w.id,{role:'fleet',name:'ระบบ'},'Check-in Daily ยกเว้นค่าปรับแล้ว')}
+  if(ch){write_('waive',i,w);n++}});if(n)bump_();return n}
+
+/* ---------- ภาพหลักฐานใน Google Drive (ไม่เปิดลิงก์สาธารณะ ดูผ่านระบบเท่านั้น) ---------- */
+function folder_(){var p=props_(),id=p.getProperty('PHOTO_FOLDER_ID');if(id){try{var f0=DriveApp.getFolderById(id);if(!f0.isTrashed())return f0}catch(e){}}var f=DriveApp.createFolder('NIMEX Car Request Photos');p.setProperty('PHOTO_FOLDER_ID',f.getId());return f}
+function savePhoto_(dc,data){if(!data||data.length>4200000)return{ok:false,error:'too_big'};var b;try{b=Utilities.base64Decode(data)}catch(e){return{ok:false,error:'bad_request'}}if((b[0]&255)!==255||(b[1]&255)!==216)return{ok:false,error:'bad_request'};
+ return{ok:true,id:folder_().createFile(Utilities.newBlob(b,'image/jpeg',dc+'_'+Utilities.formatDate(new Date(),TZ,'yyyyMMdd-HHmmss')+'_'+Utilities.getUuid().slice(0,4)+'.jpg')).getId()}}
+function okPhotos_(dc,list,have){var o=[];(Array.isArray(list)?list:[]).slice(0,6).forEach(function(id){id=String(id);if(o.indexOf(id)>=0)return;if(have.indexOf(id)>=0){o.push(id);return}try{if(DriveApp.getFileById(id).getName().indexOf(dc+'_')===0)o.push(id)}catch(e){}});return o}
+
 function refOf_(dc){var r=read_('ref');for(var i=0;i<r.length;i++)if(r[i].dc===dc)return parse_(r[i].json,null);return null}
 
 /* ---------- คัดกรอง: ต้นทุนเส้นทาง / แผนใช้รถ / บิลต่อคัน ---------- */
@@ -104,9 +135,11 @@ function mail_(c,toFleet,r,subj,body){if(!c.notify)return;try{var to=c.fleetMail
 
 function sync_(me,b){var ver=props_().getProperty('VER')||'0';if(b.ver&&b.ver===ver)return{ok:true,same:true,now:now_()};
  var all=me.role!=='dc',R=read_('req').filter(function(r){return all||r.dc===me.dc}),ids={};R.forEach(function(r){r.screen=parse_(r.screen,null);ids[r.id]=1});
+ read_('waive').forEach(function(w){if(all||w.dc===me.dc)ids[w.id]=1});
  var C=read_('cand').filter(function(x){return all||ids[x.req]}),D=read_('dcs').filter(function(d){return all||d.dc===me.dc});
  return{ok:true,ver:ver,now:now_(),me:me,cfg:cfg_(),reasons:REASONS,hires:HIRES,contacts:CONTACTS,reqs:R,cands:C,chat:read_('chat').filter(function(x){return ids[x.req]}),
   dcs:D.map(function(d){return me.role==='fleet'?d:{dc:d.dc,name:d.name,zone:d.zone}}),
+  causes:CAUSES,waives:read_('waive').filter(function(w){return all||w.dc===me.dc}).map(function(w){w.sys=parse_(w.sys,null);w.photos=parse_(w.photos,[]);return w}),
   ref:read_('ref').filter(function(r){return all||r.dc===me.dc}).map(function(r){return parse_(r.json,null)}).filter(Boolean),refAt:getSet_('refAt',null)}}
 function clean_(q){return{route:str_(q.route,40),routeName:str_(q.routeName,300),qty:Math.max(0,Math.min(20,Math.floor(+q.qty||0))),vtype:q.vtype==='CC'?'CC':'AB',reason:REASONS.indexOf(q.reason)>=0?q.reason:'',need:day_(q.need),by:str_(q.by,80),phone:str_(q.phone,30),mgr:str_(q.mgr,80),note:str_(q.note,500)}}
 /* จำนวนที่หาได้ครบ -> done · DC แจ้งว่าไม่เริ่มงาน -> กลับมาสรรหาต่อ */
@@ -117,6 +150,10 @@ function handle_(b){
  if(b.a==='sync')return sync_(me,b);
  var F=me.role==='fleet',c=cfg_();
  if(b.a==='screen'){var dc0=me.role==='dc'?me.dc:str_(b.q&&b.q.dc,8);return{ok:true,screen:screen_(clean_(b.q||{}),refOf_(dc0),c)}}
+ if(b.a==='wlist'||b.a==='photo'){var dw=me.role==='dc'?me.dc:str_(b.wdc,8);if(!/^\d{3}$/.test(dw))return{ok:false,error:'bad_request'};if(b.a==='photo')return savePhoto_(dw,b.data);
+  var used={};read_('waive').forEach(function(w){if(w.status!=='cancelled')used[w.ref]=1});var by=function(x,y){return x.date<y.date?1:-1};
+  return{ok:true,fail:read_('trips').filter(function(t){return t.dc===dw&&!used[t.id]}).sort(by),ckin:read_('ck').filter(function(k){return k.dc===dw&&k.waived!=='1'&&!used[k.key]}).sort(by)}}
+ if(b.a==='img'){var wi=read_('waive'),ix=find_(wi,String(b.id||''));if(ix<0||(me.role==='dc'&&wi[ix].dc!==me.dc)||parse_(wi[ix].photos,[]).indexOf(b.p)<0)return{ok:false,error:'denied'};try{return{ok:true,data:Utilities.base64Encode(DriveApp.getFileById(b.p).getBlob().getBytes())}}catch(e){return{ok:false,error:'not_found'}}}
  if(b.a==='ref'){if(!F)return{ok:false,error:'denied'};try{return{ok:true,n:refreshRef()}}catch(e){return{ok:false,error:'fleet_api'}}}
  var lock=LockService.getScriptLock();if(!lock.tryLock(25000))return{ok:false,error:'busy'};
  try{var now=now_(),R=read_('req'),out=function(x){bump_();var s=sync_(me,{});if(x)for(var k in x)s[k]=x[k];return s};
@@ -144,6 +181,29 @@ function handle_(b){
    write_('req',i,o);sys_(o.id,me,(b.id?'แก้ไขและยื่นใหม่':'ยื่นคำร้อง')+' '+o.qty+' คัน '+o.vtype+' · คัดกรอง: '+(s.res==='pass'?'ผ่านทุกเกณฑ์':s.res==='review'?'มีข้อที่ต้องทบทวน':'ข้อมูลไม่พอ')+(auto?' · ผ่านอัตโนมัติ เริ่มสรรหา':''));
    mail_(c,true,o,b.id?'ยื่นใหม่':'คำร้องใหม่','เหตุผล: '+o.reason);log_(me.name,'submit',o.id);return out({id:o.id})}
 
+  if(b.a==='seedw'){if(!F)return{ok:false,error:'denied'};if(read_('waive').length)return{ok:false,error:'not_empty'};writeAll_('waive',b.seed||[]);matchWaive_();log_(me.name,'seedw',(b.seed||[]).length+' รายการ');return out()}
+  if(/^w/.test(b.a)){var WL=read_('waive'),wd,wx=b.id?find_(WL,String(b.id)):-1;if(b.id&&(wx<0||(me.role==='dc'&&WL[wx].dc!==me.dc)))return{ok:false,error:'not_found'};
+   var wsave=function(){wd.updated=now;wd[me.role==='dc'?'readDC':'readFL']=now;write_('waive',wx,wd)},wmail=function(s,t){mail_(c,!F,{id:wd.id,dc:wd.dc,routeName:wd.type==='fail'?'ขอเวฟ ส่งไม่สำเร็จ '+wd.ref:'ขอเวฟ Check-in '+wd.date,qty:1,vtype:wd.plate},s,t)};
+   if(b.a==='wsubmit'){var q=b.q||{};wd=wx>=0?WL[wx]:{type:q.type==='ckin'?'ckin':'fail',dc:me.role==='dc'?me.dc:str_(q.dc,8),created:now,src:''};
+    if(wx>=0&&['new','info'].indexOf(wd.status)<0)return{ok:false,error:'state'};if(!read_('dcs').some(function(d){return d.dc===wd.dc}))return{ok:false,error:'bad_request'};
+    var cs=CAUSES[wd.type].filter(function(x){return x[0]===q.cause})[0],ph=okPhotos_(wd.dc,q.photos,wx>=0?parse_(wd.photos,[]):[]);
+    if(!cs||!str_(q.detail)||!str_(q.by))return{ok:false,error:'bad_request'};if(cs[1]&&!ph.length)return{ok:false,error:'need_photo'};
+    if(wx<0){wd.ref=str_(q.ref,60);wd.plate=str_(q.plate,20);wd.date=day_(q.date);['bills','delivered'].forEach(function(k){wd[k]=q[k]===''||q[k]==null||!isFinite(+q[k])?'':String(Math.max(0,Math.floor(+q[k])))});if(wd.bills!==''&&wd.delivered!=='')wd.failed=String(Math.max(0,wd.bills-wd.delivered));
+     var sx=sysOf_(wd,read_('trips'),read_('ck'));if(sx)applySys_(wd,sx);
+     if(!wd.plate||!wd.date||(wd.type==='fail'&&!/^\d{13}$/.test(wd.ref)))return{ok:false,error:'bad_ref'};if(!wd.ref)wd.ref=wd.dc+'|'+plateKey_(wd.plate)+'|'+wd.date;
+     var du=WL.filter(function(x){return x.type===wd.type&&x.status!=='cancelled'&&(x.ref===wd.ref||(wd.type==='ckin'&&x.dc===wd.dc&&x.date===wd.date&&plateKey_(x.plate)===plateKey_(wd.plate)))})[0];if(du)return{ok:false,error:'wdup',dup:du.dc===wd.dc?du.id:''};
+     var pr='WV-'+Utilities.formatDate(new Date(),TZ,'yyMM')+'-',mx2=0;WL.forEach(function(x){if(x.id.indexOf(pr)===0)mx2=Math.max(mx2,+x.id.slice(pr.length)||0)});wd.id=pr+('00'+(mx2+1)).slice(-3)}
+    wd.cause=cs[0];wd.detail=str_(q.detail,1000);wd.driver=str_(q.driver,80);wd.by=str_(q.by,80);wd.phone=str_(q.phone,30);wd.photos=ph;var again=wx>=0;wd.status='new';wsave();sys_(wd.id,me,(again?'แก้ไขและส่งใหม่':'ส่งเรื่องขอเวฟ')+' · '+wd.cause+(ph.length?' · แนบภาพ '+ph.length+' ภาพ':''));wmail(again?'ส่งข้อมูลเพิ่ม':'เรื่องใหม่',wd.cause+': '+wd.detail);return out({id:wd.id})}
+   if(b.a==='wdecide'){if(!F)return{ok:false,error:'denied'};var to=b.to,nt2=str_(b.note,500),ids2=(Array.isArray(b.ids)?b.ids:[b.id]).slice(0,100),cnt=0,NM={ok:'อนุมัติ',no:'ไม่อนุมัติ',info:'ขอข้อมูลเพิ่ม',done:'ดำเนินการแล้ว ยกเว้นค่าปรับในระบบแล้ว'};
+    if(!NM[to])return{ok:false,error:'bad_request'};if((to==='no'||to==='info')&&!nt2)return{ok:false,error:'need_note'};
+    ids2.forEach(function(id){wx=find_(WL,String(id));if(wx<0)return;wd=WL[wx];if(to==='done'?wd.status!=='ok':['new','info','ok','no'].indexOf(wd.status)<0||wd.status===to)return;
+     wd.status=to;if(to==='done'){wd.doneAt=now;wd.doneBy=me.name}else{wd.decAt=now;wd.decBy=me.name;wd.decNote=nt2}wsave();sys_(wd.id,me,NM[to]+(nt2?': '+nt2:''));wmail(NM[to],nt2);cnt++});
+    if(!cnt)return{ok:false,error:'state'};log_(me.name,'wdecide',to+' '+cnt+' '+ids2.join(','));return out({n:cnt})}
+   if(wx<0)return{ok:false,error:'not_found'};wd=WL[wx];
+   if(b.a==='wread'){if(me.role==='dist')return{ok:true};wd[me.role==='dc'?'readDC':'readFL']=now;write_('waive',wx,wd);return out()}
+   if(b.a==='wmsg'){var tw=str_(b.text,1000);if(!tw)return{ok:false,error:'bad_request'};write_('chat',-1,{id:Utilities.getUuid(),req:wd.id,time:now,role:me.role,who:me.name,text:tw,kind:'msg'});wsave();wmail('ข้อความใหม่จาก '+me.name,tw);return out()}
+   if(b.a==='wcancel'){if(me.role==='dist'||['new','info'].indexOf(wd.status)<0)return{ok:false,error:'state'};wd.status='cancelled';wsave();sys_(wd.id,me,'ยกเลิกเรื่อง'+(str_(b.note)?': '+str_(b.note,300):''));return out()}
+   return{ok:false,error:'unknown'}}
   if(b.a==='pool'){if(!F)return{ok:false,error:'denied'};b.a='cand'}/* ดึงรายชื่อสำรอง = เพิ่มรายชื่อใหม่ในคำร้อง */
   var C=read_('cand'),ci=b.cid?find_(C,b.cid):-1;if(b.cid&&ci<0)return{ok:false,error:'not_found'};
   var ri=find_(R,b.cid?C[ci].req:String(b.id||''));if(ri<0)return{ok:false,error:'not_found'};
@@ -170,6 +230,6 @@ function handle_(b){
 function doPost(e){var b;try{b=JSON.parse(e.postData.contents)}catch(x){return json_({ok:false,error:'bad_request'})}return json_(handle_(b))}
 
 /** กด Run ฟังก์ชันนี้ 1 ครั้งหลังวางโค้ด: สร้างแท็บ ดึงข้อมูล Fleet Performance และตั้งให้ดึงใหม่ทุก 6 ชั่วโมง */
-function setup(){Object.keys(TABS).forEach(tab_);if(!read_('set').length)putSet_('cfg',CFG_DEF);
+function setup(){Object.keys(TABS).forEach(tab_);folder_();if(!read_('set').length)putSet_('cfg',CFG_DEF);
  ScriptApp.getProjectTriggers().forEach(function(t){if(t.getHandlerFunction()==='refreshRef')ScriptApp.deleteTrigger(t)});ScriptApp.newTrigger('refreshRef').timeBased().everyHours(6).create();
  Logger.log('พร้อมใช้งาน: '+refreshRef()+' DC')}
