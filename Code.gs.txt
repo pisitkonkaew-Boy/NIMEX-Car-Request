@@ -1,0 +1,175 @@
+/** NIMEX Car Request API — ระบบ DC ร้องขอรถ / พนักงานขับ และจัดหาภายใน 3 วัน
+ *  ผูกกับ Google Sheet ใหม่ชื่อ "NIMEX Car Request Database" (Extensions > Apps Script) แล้ววางโค้ดนี้ทั้งหมด
+ *  Script Properties (Project Settings > Script Properties):
+ *    ADMIN_KEY   รหัสผู้ดูแล Fleet Planning (รหัสเดียวกับระบบอื่น ห้ามใส่ในไฟล์ใดๆ ของ repo)
+ *    DIST_KEY    (ไม่บังคับ) รหัสของส่วนงานกระจาย: เห็นทุก DC ยื่นแทน DC และพิมพ์ข้อความได้ แต่พิจารณาไม่ได้
+ *  DC เข้าใช้ด้วยรหัส PIN ราย DC ที่ผู้ดูแลสร้างในหน้าตั้งค่า */
+var FLEET_API='https://script.google.com/macros/s/AKfycbzuq0HRkXpYGzM0vuBk2gv6KabioEhy8pEpsvIoVvSGJLJyfrdSIw-E6ngkTiDvuI5c/exec';
+var TZ='Asia/Bangkok',HIDE={'680':1,'690':1,'801':1},DTRIP='จัดรถกระจาย+เข้ารับ',COLD='042';
+var TABS={
+ req:{name:'Requests',cols:['id','status','dc','route','routeName','qty','vtype','reason','need','by','phone','mgr','note','created','startAt','screen','decAt','decBy','decNote','readDC','readFL','closeNote','updated','src']},
+ cand:{name:'Candidates',cols:['id','req','dc','channel','hire','name','phone','added','by','contact','contactNote','contactAt','applyAt','workAt','code','result','resultAt','updated']},
+ chat:{name:'Chat',cols:['id','req','time','role','who','text','kind']},
+ dcs:{name:'DCs',cols:['dc','name','zone','pin','email','active']},
+ ref:{name:'Ref',cols:['dc','json']},
+ set:{name:'Settings',cols:['key','json']},
+ log:{name:'Log',cols:['time','who','action','detail']}};
+var REASONS=['พนักงานขับรถแจ้งลาออก','ผู้ประกอบการแจ้งลาออก','เพิ่มเส้นทางใหม่','พนักงานลาป่วยเนื่องจากประสบอุบัติเหตุ','ผู้ประกอบการรถเสีย(รถขาด)','อื่นๆ'];
+var HIRES=['พนักงานจ้างขับ(รายวัน)','พนักงานจ้างขับ(OS)','พนักงานจ้างขับ(เข้าระบบ)','ผู้ประกอบการ','รถเสริม'];
+var CONTACTS=['สนใจ นัดเข้ามากรอกใบสมัคร','มากรอกใบสมัครแล้ว','อยู่ระหว่างเตรียมเอกสาร','มาเรียนรู้การวิ่งงาน','ไม่รับสาย / ไม่ตอบกลับ','ได้งานแล้ว','ไม่สะดวกเรื่องเส้นทางหรือการเดินทาง','ไม่มาตามนัด','เอกสารไม่ครบ','ไม่สนใจเงื่อนไข','อื่นๆ'];
+var RESULTS={wait:1,ok:1,no:1,cancel:1};
+/* เกณฑ์ตั้งต้น: ต้นทุน 26% = ขอบเกรด D ของ Fleet Performance · แผน +10% = ค่าเตือนเดียวกับ Fleet Performance */
+var CFG_DEF={slaDays:3,slaFrom:'created',slaCount:'wd',costMax:26,planTol:10,utilMin:75,minTrips:5,autoPass:false,
+ grade:[95,90,85,80],notify:true,fleetMail:'',url:'',
+ steps:['คัดกรองคำร้อง แล้วโทรหารายชื่อสำรองของ DC และภาคเดียวกันก่อน','หารายใหม่: พนักงานจ้างขับรายวัน และ OS','สรุปผู้พร้อมเริ่มงาน ถ้ายังไม่มี ให้จองรถเสริมไว้','ใช้รถเสริมชั่วคราว และแจ้งผู้จัดการ']};
+
+function props_(){return PropertiesService.getScriptProperties()}
+function ss_(){return SpreadsheetApp.getActiveSpreadsheet()}
+function tab_(k){var d=TABS[k],s=ss_(),t=s.getSheetByName(d.name);
+ if(!t){t=s.insertSheet(d.name);t.getRange(1,1,t.getMaxRows(),d.cols.length).setNumberFormat('@');t.getRange(1,1,1,d.cols.length).setValues([d.cols]).setFontWeight('bold');t.setFrozenRows(1)}
+ return t}
+function read_(k){var t=tab_(k),n=t.getLastRow(),c=TABS[k].cols;return n<2?[]:t.getRange(2,1,n-1,c.length).getDisplayValues().map(function(r){var o={};c.forEach(function(x,i){o[x]=r[i]});return o})}
+function arr_(k,o){return TABS[k].cols.map(function(c){var v=o[c];return v==null?'':typeof v==='object'?JSON.stringify(v):String(v)})}
+function write_(k,idx,o){var t=tab_(k),r=arr_(k,o),g=t.getRange(idx>=0?idx+2:t.getLastRow()+1,1,1,r.length);g.setNumberFormat('@');g.setValues([r])}
+function writeAll_(k,list){var t=tab_(k),n=t.getLastRow(),w=TABS[k].cols.length;if(n>1)t.getRange(2,1,n-1,w).clearContent();if(!list.length)return;var g=t.getRange(2,1,list.length,w);g.setNumberFormat('@');g.setValues(list.map(function(o){return arr_(k,o)}))}
+function json_(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)}
+function now_(){return Utilities.formatDate(new Date(),TZ,"yyyy-MM-dd'T'HH:mm:ss")}
+function str_(v,n){return String(v==null?'':v).replace(/[\r\t]+/g,' ').trim().slice(0,n||200)}
+function parse_(s,d){try{return s?JSON.parse(s):d}catch(e){return d}}
+function day_(s){return /^\d{4}-\d{2}-\d{2}/.test(String(s||''))?String(s).slice(0,10):''}
+function log_(who,a,d){write_('log',-1,{time:now_(),who:who,action:a,detail:str_(d,400)})}
+function bump_(){props_().setProperty('VER',String(Date.now())+'-'+Math.floor(Math.random()*1e4))}
+function getSet_(k,d){var r=read_('set');for(var i=0;i<r.length;i++)if(r[i].key===k)return parse_(r[i].json,d);return d}
+function putSet_(k,v){var r=read_('set'),x=-1;for(var i=0;i<r.length;i++)if(r[i].key===k)x=i;write_('set',x,{key:k,json:JSON.stringify(v)})}
+function cfg_(){var c=getSet_('cfg',{}),o={};for(var k in CFG_DEF)o[k]=k in c?c[k]:CFG_DEF[k];return o}
+function find_(list,id){for(var i=0;i<list.length;i++)if(list[i].id===id)return i;return-1}
+
+/* ---------- ข้อมูลต้นทุนและแผนใช้รถจาก Fleet Performance (30 วันล่าสุด) ----------
+   สูตรเดียวกับหน้าเว็บ: %ต้นทุนกระจาย = ต้นทุน ÷ รายได้ · รถตามแผน = ปัดขึ้น(บิล ÷ PA) แยก AB/CC รายวัน */
+function addDays_(k,n){var p=k.split('-'),d=new Date(Date.UTC(+p[0],p[1]-1,+p[2]+n));return d.toISOString().slice(0,10)}
+function isSun_(k){return new Date(k+'T00:00:00Z').getUTCDay()===0}
+function computeRef_(dcs,W){
+ var cat=function(k){var o=[];W.forEach(function(m){(m[k]||[]).forEach(function(r){o.push(r)})});return o};
+ var cost=cat('cost'),last='';cost.forEach(function(r){if(r[0]>last)last=r[0]});var from=addDays_(last,-29);
+ var inn=function(d){return d>=from&&d<=last},BD={},TD={},rn={},O={},r2=function(v){return v==null||!isFinite(v)?null:Math.round(v*100)/100};
+ W.forEach(function(m){for(var k in m.routes||{})rn[k]=m.routes[k]});
+ dcs.forEach(function(d){var c=String(d[0]);if(!HIDE[c])O[c]={dc:c,name:String(d[1]),pa:+d[2]||0,zone:String(d[3]||''),group:String(d[5]||''),k:[0,0,0,0],b:{},t:{},rt:{},n:0,bt:0,bd:0}});
+ cost.forEach(function(r){var o=O[r[1]];if(!o||!inn(r[0]))return;o.k[0]+=+r[7]||0;o.k[1]+=+r[8]||0;o.k[2]+=+r[11]||0;o.k[3]+=+r[12]||0});
+ cat('bills').forEach(function(r){if(!HIDE[r[1]])BD[r[0]]=1;var o=O[r[1]];if(!o||!inn(r[0]))return;var x=o.b[r[0]]||(o.b[r[0]]=[0,0]);x[r[2]==='CC'?1:0]+=+r[4]||0});
+ var tc={};cat('tcost').forEach(function(r){var x=tc[r[1]]||(tc[r[1]]=[0,0]);x[0]+=+r[2]||0;x[1]+=+r[3]||0});
+ cat('trips').forEach(function(t){var o=O[t[5]];if(!o||t[8]!==DTRIP||!inn(t[1]))return;TD[t[1]]=1;var cc=t[6]===COLD?1:0,x=o.t[t[1]]||(o.t[t[1]]=[0,0]);x[cc]++;o.n++;o.bt+=+t[10]||0;o.bd+=+t[11]||0;
+  var g=o.rt[t[9]]||(o.rt[t[9]]={n:0,c:0,b:0,d:0,rv:0,w:0});g.n++;g.c+=cc;g.b+=+t[10]||0;g.d+=+t[11]||0;var m=tc[t[0]];if(m){g.rv+=m[0];g.w+=m[1]}});
+ /* วันทำการ (จ.-ส.) ที่มีทั้งบิลและรถวิ่ง ทุก DC ใช้จำนวนวันเดียวกัน ตรงกับหน้าเทียบแผน-จริงของ Fleet Performance */
+ var days=Object.keys(TD).filter(function(d){return BD[d]&&!isSun_(d)}),n=days.length;
+ var out=[];for(var c in O){var o=O[c],p=[0,0],a=[0,0];
+  days.forEach(function(d){for(var i=0;i<2;i++){var q=(o.b[d]||[0,0])[i];p[i]+=q>0?(o.pa>0?Math.ceil(q/o.pa):1):0;a[i]+=(o.t[d]||[0,0])[i]}});
+  var av=function(v){return n?r2(v/n):null},pc=function(x,y){return y>0?r2(x/y*100):null};
+  out.push({dc:c,name:o.name,zone:o.zone,group:o.group,pa:o.pa,from:from,to:last,days:n,cost:[pc(o.k[1]+o.k[3],o.k[0]+o.k[2]),pc(o.k[1],o.k[0]),pc(o.k[3],o.k[2])],
+   plan:[av(p[0]+p[1]),av(p[0]),av(p[1])],act:[av(a[0]+a[1]),av(a[0]),av(a[1])],bpt:o.n?r2(o.bt/o.n):null,dpt:o.n?r2(o.bd/o.n):null,
+   routes:Object.keys(o.rt).filter(function(k){return k&&o.rt[k].n>=2}).sort(function(x,y){return o.rt[y].n-o.rt[x].n}).slice(0,60).map(function(k){var g=o.rt[k];return[k,rn[k]||'',g.n,g.c*2>g.n?'CC':'AB',r2(g.b/g.n),r2(g.d/g.n),pc(g.w,g.rv)]})})}
+ return out}
+function refreshRef(){var get=function(q){return JSON.parse(UrlFetchApp.fetch(FLEET_API+'?'+q,{followRedirects:true}).getContentText())};
+ var m=get('a=meta'),ms=(m.months||[]).slice().sort().slice(-2),W=ms.map(function(x){return get('a=month&m='+x)});if(!m.dcs||!W.length)throw new Error('fleet_api');
+ var R=computeRef_(m.dcs,W);saveRef_(R);return R.length}
+function saveRef_(R){writeAll_('ref',R.map(function(r){return{dc:r.dc,json:JSON.stringify(r)}}));
+ var old={},have=read_('dcs');have.forEach(function(d){old[d.dc]=d});R.forEach(function(r){var d=old[r.dc];if(d){d.name=r.name;d.zone=r.zone}else have.push({dc:r.dc,name:r.name,zone:r.zone,pin:'',email:'',active:'1'})});writeAll_('dcs',have);
+ putSet_('refAt',{at:now_(),from:R[0]&&R[0].from,to:R[0]&&R[0].to});bump_()}
+function refOf_(dc){var r=read_('ref');for(var i=0;i<r.length;i++)if(r[i].dc===dc)return parse_(r[i].json,null);return null}
+
+/* ---------- คัดกรอง: ต้นทุนเส้นทาง / แผนใช้รถ / บิลต่อคัน ---------- */
+function screen_(q,ref,c){
+ if(!ref)return{res:'nodata',checks:[]};
+ var rt=null;(ref.routes||[]).forEach(function(r){if(r[0]===q.route)rt=r});if(rt&&rt[2]<c.minTrips)rt=null;
+ var ti=q.vtype==='CC'?2:1,ck=[],useRt=rt&&rt[6]!=null,cv=useRt?rt[6]:ref.cost[ti];
+ ck.push({k:'cost',v:cv,lim:c.costMax,ok:cv==null?null:cv<c.costMax,src:useRt?'route':'dc'});
+ var add=q.reason==='เพิ่มเส้นทางใหม่'?Math.max(1,+q.qty||1):0,plan=ref.plan[0],act=ref.act[0],lim=plan==null?null:Math.round(plan*(1+c.planTol/100)*10)/10;
+ ck.push({k:'plan',v:act==null?null:Math.round((act+add)*10)/10,lim:lim,plan:plan,add:add,ok:act==null||plan==null?null:Math.round((act+add)*10)/10<=lim});
+ var b=rt?rt[4]:ref.bpt,u=b!=null&&ref.pa?Math.round(b/ref.pa*100):null;
+ ck.push({k:'load',v:u,lim:c.utilMin,bpt:b,dpt:rt?rt[5]:ref.dpt,pa:ref.pa,ok:u==null?null:u>=c.utilMin,src:rt?'route':'dc'});
+ var bad=ck.filter(function(x){return x.ok===false}).length,nd=ck.filter(function(x){return x.ok===null}).length;
+ return{res:bad?'review':nd?'nodata':'pass',checks:ck,cost:ref.cost,plan:ref.plan,act:ref.act,from:ref.from,to:ref.to}}
+
+/* ---------- สิทธิ์ ---------- */
+function who_(b){var p=props_(),a=p.getProperty('ADMIN_KEY'),d=p.getProperty('DIST_KEY'),k=String(b.key||'');
+ if(k){if(a&&k===a)return{role:'fleet',name:str_(b.who,60)||'Fleet Planning'};if(d&&k===d)return{role:'dist',name:str_(b.who,60)||'ส่วนงานกระจาย'};Utilities.sleep(1200);return null}
+ var dc=str_(b.dc,8),pin=str_(b.pin,12),c=CacheService.getScriptCache(),ck='pf-'+dc,f=+(c.get(ck)||0);if(!dc||!pin)return null;if(f>=8)return{locked:1};
+ var L=read_('dcs');for(var i=0;i<L.length;i++)if(L[i].dc===dc&&L[i].pin&&L[i].pin===pin&&L[i].active!=='0')return{role:'dc',dc:dc,name:str_(b.who,60)||L[i].name,dcName:L[i].name};
+ c.put(ck,String(f+1),600);Utilities.sleep(600);return null}
+function dcName_(dc){var L=read_('dcs');for(var i=0;i<L.length;i++)if(L[i].dc===dc)return L[i].name;return dc}
+function doGet(){return json_({ok:true,dcs:read_('dcs').filter(function(d){return d.active!=='0'}).map(function(d){return[d.dc,d.name]}),now:now_()})}
+
+function sys_(id,me,text){write_('chat',-1,{id:Utilities.getUuid(),req:id,time:now_(),role:me.role,who:me.name,text:str_(text,1000),kind:'sys'})}
+function mail_(c,toFleet,r,subj,body){if(!c.notify)return;try{var to=c.fleetMail;if(!toFleet){to='';read_('dcs').forEach(function(d){if(d.dc===r.dc)to=d.email})}
+ if(to)MailApp.sendEmail({to:to,subject:'[NIMEX Car Request] '+r.id+' '+subj,body:dcName_(r.dc)+' · '+(r.routeName||r.route)+' · '+r.qty+' คัน '+r.vtype+'\n\n'+body+(c.url?'\n\nเปิดคำร้อง: '+c.url+'#'+r.id:''),name:'NIMEX Car Request'})}catch(e){}}
+
+function sync_(me,b){var ver=props_().getProperty('VER')||'0';if(b.ver&&b.ver===ver)return{ok:true,same:true,now:now_()};
+ var all=me.role!=='dc',R=read_('req').filter(function(r){return all||r.dc===me.dc}),ids={};R.forEach(function(r){r.screen=parse_(r.screen,null);ids[r.id]=1});
+ var C=read_('cand').filter(function(x){return all||ids[x.req]}),D=read_('dcs').filter(function(d){return all||d.dc===me.dc});
+ return{ok:true,ver:ver,now:now_(),me:me,cfg:cfg_(),reasons:REASONS,hires:HIRES,contacts:CONTACTS,reqs:R,cands:C,chat:read_('chat').filter(function(x){return ids[x.req]}),
+  dcs:D.map(function(d){return me.role==='fleet'?d:{dc:d.dc,name:d.name,zone:d.zone}}),
+  ref:read_('ref').filter(function(r){return all||r.dc===me.dc}).map(function(r){return parse_(r.json,null)}).filter(Boolean),refAt:getSet_('refAt',null)}}
+function clean_(q){return{route:str_(q.route,40),routeName:str_(q.routeName,300),qty:Math.max(0,Math.min(20,Math.floor(+q.qty||0))),vtype:q.vtype==='CC'?'CC':'AB',reason:REASONS.indexOf(q.reason)>=0?q.reason:'',need:day_(q.need),by:str_(q.by,80),phone:str_(q.phone,30),mgr:str_(q.mgr,80),note:str_(q.note,500)}}
+/* จำนวนที่หาได้ครบ -> done · DC แจ้งว่าไม่เริ่มงาน -> กลับมาสรรหาต่อ */
+function settle_(r,cands){var n=cands.filter(function(c){return c.req===r.id&&c.result==='ok'}).length;if(r.status==='sourcing'&&n>=+r.qty)r.status='done';else if(r.status==='done'&&n<+r.qty)r.status='sourcing';return n}
+
+function handle_(b){
+ var me=who_(b);if(me&&me.locked)return{ok:false,error:'locked'};if(!me)return{ok:false,error:'denied'};
+ if(b.a==='sync')return sync_(me,b);
+ var F=me.role==='fleet',c=cfg_();
+ if(b.a==='screen'){var dc0=me.role==='dc'?me.dc:str_(b.q&&b.q.dc,8);return{ok:true,screen:screen_(clean_(b.q||{}),refOf_(dc0),c)}}
+ if(b.a==='ref'){if(!F)return{ok:false,error:'denied'};try{return{ok:true,n:refreshRef()}}catch(e){return{ok:false,error:'fleet_api'}}}
+ var lock=LockService.getScriptLock();if(!lock.tryLock(25000))return{ok:false,error:'busy'};
+ try{var now=now_(),R=read_('req'),out=function(x){bump_();var s=sync_(me,{});if(x)for(var k in x)s[k]=x[k];return s};
+  if(b.a==='cfg'){if(!F)return{ok:false,error:'denied'};var v=b.v||{},n=c;
+   ['slaDays','costMax','planTol','utilMin','minTrips'].forEach(function(k){if(v[k]!=null&&isFinite(+v[k])&&+v[k]>=0)n[k]=+v[k]});if(n.slaDays<1)n.slaDays=1;
+   if(v.slaFrom)n.slaFrom=v.slaFrom==='approved'?'approved':'created';if(v.slaCount)n.slaCount=v.slaCount==='work'||v.slaCount==='cal'?v.slaCount:'wd';
+   ['autoPass','notify'].forEach(function(k){if(v[k]!=null)n[k]=!!v[k]});['fleetMail','url'].forEach(function(k){if(v[k]!=null)n[k]=str_(v[k],300)});
+   if(Array.isArray(v.steps))n.steps=v.steps.map(function(x){return str_(x,200)}).filter(String).slice(0,8);
+   if(Array.isArray(v.grade)&&v.grade.length===4&&v.grade.every(function(x){return isFinite(+x)}))n.grade=v.grade.map(Number);
+   putSet_('cfg',n);log_(me.name,'cfg','');return out()}
+  if(b.a==='dcs'){if(!F)return{ok:false,error:'denied'};var L=read_('dcs');
+   if(b.gen){var used={};L.forEach(function(d){used[d.pin]=1});L.forEach(function(d){if(b.gen==='all'?d.pin==='':d.dc===b.gen){var p;do{p=String(100000+parseInt(Utilities.getUuid().replace(/-/g,'').slice(0,8),16)%900000)}while(used[p]);used[p]=1;d.pin=p}})}
+   if(b.mail)L.forEach(function(d){if(d.dc in b.mail)d.email=str_(b.mail[d.dc],200)});writeAll_('dcs',L);log_(me.name,'dcs',b.gen||'mail');return out()}
+  if(b.a==='seed'){if(!F)return{ok:false,error:'denied'};if(R.length)return{ok:false,error:'not_empty'};
+   ['req','cand','chat'].forEach(function(k){writeAll_(k,(b.seed&&b.seed[k]||[]).map(function(o){if(k==='req'&&!o.screen)o.screen='';return o}))});log_(me.name,'seed',(b.seed.req||[]).length+' คำร้อง');return out()}
+  if(b.a==='submit'){var q=clean_(b.q||{}),dc=me.role==='dc'?me.dc:str_(b.q&&b.q.dc,8),D=read_('dcs').some(function(d){return d.dc===dc});
+   if(!D||!q.routeName||!q.qty||!q.reason||!q.by||!q.mgr)return{ok:false,error:'bad_request'};
+   var dup=R.filter(function(r){return r.dc===dc&&(r.status==='new'||r.status==='sourcing'||r.status==='replan')&&r.id!==b.id&&(q.route?r.route===q.route:r.routeName===q.routeName)&&r.vtype===q.vtype});
+   if(dup.length&&!b.force)return{ok:false,error:'dup',dup:dup[0].id};
+   var s=screen_(q,refOf_(dc),c),i=b.id?find_(R,b.id):-1,o;
+   if(b.id){if(i<0||(me.role==='dc'&&R[i].dc!==me.dc)||(R[i].status!=='replan'&&R[i].status!=='new'))return{ok:false,error:'state'};o=R[i];for(var k in q)o[k]=q[k];if(o.status==='replan')o.startAt=now;o.decAt=o.decBy=o.decNote=''}
+   else{var pre='CR-'+Utilities.formatDate(new Date(),TZ,'yyMM')+'-',mx=0;R.forEach(function(r){if(r.id.indexOf(pre)===0)mx=Math.max(mx,+r.id.slice(pre.length)||0)});o=q;o.id=pre+('00'+(mx+1)).slice(-3);o.dc=dc;o.created=now;o.startAt=now}
+   o.status='new';o.screen=s;o.updated=now;if(me.role==='dc')o.readDC=now;else o.readFL=now;
+   var auto=c.autoPass&&s.res==='pass';if(auto){o.status='sourcing';o.decAt=now;o.decBy='ระบบ';o.decNote='ผ่านทุกเกณฑ์'}
+   write_('req',i,o);sys_(o.id,me,(b.id?'แก้ไขและยื่นใหม่':'ยื่นคำร้อง')+' '+o.qty+' คัน '+o.vtype+' · คัดกรอง: '+(s.res==='pass'?'ผ่านทุกเกณฑ์':s.res==='review'?'มีข้อที่ต้องทบทวน':'ข้อมูลไม่พอ')+(auto?' · ผ่านอัตโนมัติ เริ่มสรรหา':''));
+   mail_(c,true,o,b.id?'ยื่นใหม่':'คำร้องใหม่','เหตุผล: '+o.reason);log_(me.name,'submit',o.id);return out({id:o.id})}
+
+  if(b.a==='pool'){if(!F)return{ok:false,error:'denied'};b.a='cand'}/* ดึงรายชื่อสำรอง = เพิ่มรายชื่อใหม่ในคำร้อง */
+  var C=read_('cand'),ci=b.cid?find_(C,b.cid):-1;if(b.cid&&ci<0)return{ok:false,error:'not_found'};
+  var ri=find_(R,b.cid?C[ci].req:String(b.id||''));if(ri<0)return{ok:false,error:'not_found'};
+  var r=R[ri];if(me.role==='dc'&&r.dc!==me.dc)return{ok:false,error:'denied'};
+  var save=function(){r.updated=now;if(me.role==='dc')r.readDC=now;else r.readFL=now;write_('req',ri,r)};
+  if(b.a==='read'){if(me.role==='dist')return{ok:true};r[me.role==='dc'?'readDC':'readFL']=now;write_('req',ri,r);return out()}
+  if(b.a==='msg'){var tx=str_(b.text,1000);if(!tx)return{ok:false,error:'bad_request'};write_('chat',-1,{id:Utilities.getUuid(),req:r.id,time:now,role:me.role,who:me.name,text:tx,kind:'msg'});save();mail_(c,me.role!=='fleet',r,'ข้อความใหม่จาก '+me.name,tx);return out()}
+  if(b.a==='cancel'){if(me.role==='dist'||r.status==='done'||r.status==='cancelled')return{ok:false,error:'state'};r.status='cancelled';r.closeNote=str_(b.note,300);save();sys_(r.id,me,'ยกเลิกคำร้อง'+(r.closeNote?': '+r.closeNote:''));mail_(c,me.role!=='fleet',r,'ยกเลิก',r.closeNote);log_(me.name,'cancel',r.id);return out()}
+  if(b.a==='decide'){if(!F)return{ok:false,error:'denied'};if(r.status!=='new')return{ok:false,error:'state'};var nt=str_(b.note,500);if(!b.pass&&!nt)return{ok:false,error:'need_note'};
+   r.status=b.pass?'sourcing':'replan';r.decAt=now;r.decBy=me.name;r.decNote=nt;save();sys_(r.id,me,(b.pass?'ผ่าน สรรหาตามที่ร้องขอ':'ไม่ผ่าน ปรับแผนงานกระจาย')+(nt?': '+nt:''));mail_(c,false,r,b.pass?'ผ่าน เริ่มสรรหา':'ไม่ผ่าน ปรับแผน',nt);log_(me.name,'decide',r.id+' '+r.status);return out()}
+  if(b.a==='cand'){if(!F)return{ok:false,error:'denied'};if(r.status!=='sourcing')return{ok:false,error:'state'};var x=b.c||{},nm=str_(x.name,100);if(!nm)return{ok:false,error:'bad_request'};
+   var ph=str_(x.phone,30),same=ph&&C.some(function(y){return y.req===r.id&&y.phone.replace(/\D/g,'')===ph.replace(/\D/g,'')});if(same)return{ok:false,error:'cand_dup'};
+   write_('cand',-1,{id:'C'+Utilities.getUuid().slice(0,8),req:r.id,dc:r.dc,channel:x.channel==='OS'?'OS':'Fleet',hire:HIRES.indexOf(x.hire)>=0?x.hire:'',name:nm,phone:ph,added:now,by:me.name,result:'wait',updated:now});
+   save();sys_(r.id,me,'ส่งรายชื่อ: '+nm+' ให้ DC ติดต่อ');mail_(c,false,r,'มีรายชื่อใหม่ให้ติดต่อ','ชื่อ: '+nm+' · เปิดระบบเพื่อดูเบอร์โทรและตอบผล');return out()}
+  if(b.a==='reply'){if(me.role==='dist'||(r.status!=='sourcing'&&r.status!=='done'))return{ok:false,error:'state'};var p=C[ci],y=b.c||{},was=p.result;
+   if(y.contact!=null){p.contact=CONTACTS.indexOf(y.contact)>=0?y.contact:p.contact;p.contactAt=now}['contactNote','code'].forEach(function(k){if(y[k]!=null)p[k]=str_(y[k],300)});['applyAt','workAt'].forEach(function(k){if(y[k]!=null)p[k]=day_(y[k])});
+   if(F&&y.hire!=null&&HIRES.indexOf(y.hire)>=0)p.hire=y.hire;
+   if(y.result&&RESULTS[y.result]&&y.result!==was){if(y.result==='ok'){if(!p.workAt)return{ok:false,error:'need_work'};if(C.filter(function(z){return z.req===r.id&&z.result==='ok'}).length>=+r.qty)return{ok:false,error:'full'}}p.result=y.result;p.resultAt=y.result==='ok'?now:''}
+   p.updated=now;write_('cand',ci,p);settle_(r,C);save();
+   sys_(r.id,me,p.name+': '+(p.result!==was?({ok:'ได้ตัวแล้ว เริ่มงาน '+p.workAt,no:'ไม่สำเร็จ เก็บเป็นรายชื่อสำรอง',cancel:'ยกเลิก',wait:'กลับมารอผล'})[p.result]:(p.contact||'อัปเดตข้อมูล'))+(p.contactNote?' · '+p.contactNote:'')+(r.status==='done'&&p.result!==was?' · จัดหาครบแล้ว':''));
+   mail_(c,!F,r,'ผลการติดต่อ',p.name+': '+(p.contact||'')+' '+(p.contactNote||''));return out()}
+  return{ok:false,error:'unknown'}
+ }finally{lock.releaseLock()}}
+function doPost(e){var b;try{b=JSON.parse(e.postData.contents)}catch(x){return json_({ok:false,error:'bad_request'})}return json_(handle_(b))}
+
+/** กด Run ฟังก์ชันนี้ 1 ครั้งหลังวางโค้ด: สร้างแท็บ ดึงข้อมูล Fleet Performance และตั้งให้ดึงใหม่ทุก 6 ชั่วโมง */
+function setup(){Object.keys(TABS).forEach(tab_);if(!read_('set').length)putSet_('cfg',CFG_DEF);
+ ScriptApp.getProjectTriggers().forEach(function(t){if(t.getHandlerFunction()==='refreshRef')ScriptApp.deleteTrigger(t)});ScriptApp.newTrigger('refreshRef').timeBased().everyHours(6).create();
+ Logger.log('พร้อมใช้งาน: '+refreshRef()+' DC')}
